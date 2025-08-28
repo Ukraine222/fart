@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Крестики‑нолики с другом — P2P</title>
+  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <meta name="color-scheme" content="light dark" />
+  <style>
+    :root { --tile: clamp(80px, 18vmin, 140px); }
+    .grid-ttt { display:grid; grid-template-columns:repeat(3,var(--tile)); grid-template-rows:repeat(3,var(--tile)); gap:10px }
+    .cell { user-select:none; -webkit-tap-highlight-color:transparent }
+  </style>
+</head>
+<body class="min-h-screen bg-gradient-to-b from-slate-50 to-slate-100 dark:from-slate-900 dark:to-slate-950 text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
+  <div class="w-full max-w-3xl">
+    <div class="mb-6 flex items-center justify-between">
+      <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">Крестики‑нолики онлайн</h1>
+      <a href="https://gptonline.ai/" target="_blank" class="text-sm opacity-70 hover:opacity-100">gptonline.ai</a>
+    </div>
+
+    <div class="grid md:grid-cols-2 gap-6 items-start">
+      <!-- Левая колонка: игровое поле -->
+      <section class="bg-white/70 dark:bg-white/5 backdrop-blur rounded-2xl shadow p-4 sm:p-6">
+        <div class="flex items-center justify-between mb-3">
+          <div class="text-sm"><span class="opacity-70">Комната:</span> <code id="roomId" class="font-mono"></code></div>
+          <button id="copyLink" class="px-3 py-1.5 rounded-xl bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 text-sm active:scale-95 disabled:opacity-40">Копировать ссылку</button>
+        </div>
+
+        <div id="status" class="mb-4 text-lg font-medium">⏳ Инициализация…</div>
+
+        <div id="board" class="grid-ttt mx-auto">
+          <!-- 9 клеток -->
+        </div>
+
+        <div class="mt-4 flex items-center gap-3">
+          <button id="reset" class="px-4 py-2 rounded-xl border border-slate-300/60 dark:border-slate-700 hover:bg-slate-100/70 dark:hover:bg-slate-800/40 disabled:opacity-40">Сбросить</button>
+          <div id="youAre" class="text-sm opacity-80"></div>
+        </div>
+      </section>
+
+      <!-- Правая колонка: подключение и помощь -->
+      <aside class="bg-white/70 dark:bg-white/5 backdrop-blur rounded-2xl shadow p-4 sm:p-6 space-y-4">
+        <h2 class="text-lg font-semibold">Как играть с другом</h2>
+        <ol class="list-decimal list-inside space-y-2 text-sm leading-6 opacity-90">
+          <li>Нажмите <b>Создать комнату</b> (или откройте страницу — комната создастся сама).</li>
+          <li>Скопируйте ссылку и отправьте другу.</li>
+          <li>Друг открывает ссылку — вы подключаетесь напрямую (P2P).</li>
+          <li>Ходит <b>крестик (X)</b> первым. Ходы и результаты синхронизируются автоматически.</li>
+        </ol>
+
+        <div class="flex gap-3">
+          <button id="create" class="px-4 py-2 rounded-xl bg-blue-600 text-white hover:bg-blue-700 active:scale-95">Создать комнату</button>
+          <input id="joinInput" class="flex-1 px-3 py-2 rounded-xl border border-slate-300/60 dark:border-slate-700 bg-transparent" placeholder="ID комнаты" />
+          <button id="joinBtn" class="px-4 py-2 rounded-xl border border-slate-300/60 dark:border-slate-700 hover:bg-slate-100/70 dark:hover:bg-slate-800/40">Присоединиться</button>
+        </div>
+
+        <details class="text-sm opacity-80">
+          <summary class="cursor-pointer select-none">Технически</summary>
+          <p class="mt-2">Это однофайловый сайт. Связь — через <a class="underline" href="https://peerjs.com/" target="_blank">PeerJS</a> (WebRTC DataChannel) с публичным облачным Peer‑сервером. Разместите файл где угодно — и играйте.</p>
+        </details>
+      </aside>
+    </div>
+
+    <footer class="mt-6 text-center text-sm opacity-70">Сделано ради простоты. Подходит для быстрой игры 1×1. ✦</footer>
+  </div>
+
+  <script>
+    // ======= Вспомогательные =======
+    const $ = s => document.querySelector(s);
+    const boardEl = $('#board');
+    const statusEl = $('#status');
+    const roomIdEl = $('#roomId');
+    const youAreEl = $('#youAre');
+    const copyLinkBtn = $('#copyLink');
+    const resetBtn = $('#reset');
+    const createBtn = $('#create');
+    const joinInput = $('#joinInput');
+    const joinBtn = $('#joinBtn');
+
+    const url = new URL(location.href);
+    const urlRoom = url.searchParams.get('room') || '';
+
+    // Состояние игры
+    const State = {
+      board: Array(9).fill(null), // ["X","O",...]
+      xIsNext: true,
+      winner: null,
+      started: false,
+      hostId: null,
+    };
+
+    // Роль игрока: 'host' или 'guest'
+    let role = 'host';
+    let meSymbol = null; // 'X' или 'O'
+
+    // PeerJS
+    let peer = null;
+    let conn = null; // DataConnection
+
+    // Создание поля 3×3
+    function renderBoard() {
+      boardEl.innerHTML = '';
+      for (let i = 0; i < 9; i++) {
+        const btn = document.createElement('button');
+        btn.className = 'cell text-5xl sm:text-6xl font-bold flex items-center justify-center rounded-2xl bg-white dark:bg-slate-900 shadow border border-slate-200/60 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors';
+        btn.dataset.idx = i;
+        btn.textContent = State.board[i] || '';
+        btn.addEventListener('click', onCellClick);
+        boardEl.appendChild(btn);
+      }
+    }
+
+    function setStatus(text) { statusEl.textContent = text; }
+
+    function calcWinner(b) {
+      const lines = [ [0,1,2],[3,4,5],[6,7,8], [0,3,6],[1,4,7],[2,5,8], [0,4,8],[2,4,6] ];
+      for (const [a,c,d] of lines) {
+        if (b[a] && b[a] === b[c] && b[a] === b[d]) return b[a];
+      }
+      return b.every(Boolean) ? 'draw' : null;
+    }
+
+    function updateUI() {
+      renderBoard();
+      const turn = State.xIsNext ? 'X' : 'O';
+      if (State.winner === 'draw') setStatus('🤝 Ничья.');
+      else if (State.winner) setStatus(`🏁 Победа: ${State.winner}`);
+      else if (!State.started) setStatus('⏳ Ожидание соперника…');
+      else setStatus(`Ходит: ${turn}`);
+      youAreEl.textContent = meSymbol ? `Вы играете за: ${meSymbol}` : '';
+      resetBtn.disabled = !State.started;
+    }
+
+    function applyMove(i, symbol) {
+      if (State.winner || State.board[i]) return false;
+      const myTurn = (symbol === 'X' && State.xIsNext) || (symbol === 'O' && !State.xIsNext);
+      if (!myTurn) return false;
+      State.board[i] = symbol;
+      State.xIsNext = !State.xIsNext;
+      const w = calcWinner(State.board);
+      if (w) State.winner = w;
+      return true;
+    }
+
+    function resetGame(broadcast=true) {
+      State.board = Array(9).fill(null);
+      State.xIsNext = true;
+      State.winner = null;
+      updateUI();
+      if (broadcast) send({ type:'state', payload: snapshot() });
+    }
+
+    function snapshot() {
+      return { board: State.board, xIsNext: State.xIsNext, winner: State.winner, started: State.started, hostId: State.hostId };
+    }
+
+    function hydrate(s) {
+      State.board = s.board; State.xIsNext = s.xIsNext; State.winner = s.winner; State.started = s.started; State.hostId = s.hostId;
+      updateUI();
+    }
+
+    function onCellClick(e) {
+      if (!State.started) return;
+      const i = +e.currentTarget.dataset.idx;
+      if (role === 'host') {
+        if (applyMove(i, meSymbol)) {
+          updateUI();
+          send({ type:'state', payload: snapshot() });
+        }
+      } else {
+        // Гость шлёт запрос хода хосту
+        const myTurn = (meSymbol === 'X' && State.xIsNext) || (meSymbol === 'O' && !State.xIsNext);
+        if (!myTurn || State.board[i]) return;
+        send({ type:'move', payload: { index: i, symbol: meSymbol } });
+      }
+    }
+
+    function send(msg) { if (conn && conn.open) conn.send(msg); }
+
+    function setRoomId(id) {
+      roomIdEl.textContent = id || '—';
+      const link = `${location.origin}${location.pathname}?room=${encodeURIComponent(id)}`;
+      copyLinkBtn.onclick = async () => {
+        try { await navigator.clipboard.writeText(link); copyLinkBtn.textContent = 'Ссылка скопирована!'; setTimeout(()=>copyLinkBtn.textContent='Копировать ссылку',1500); } catch (e) {}
+      };
+      // Подставим в поле для join
+      joinInput.value = id;
+      // Обновим адрес, если мы хост
+      if (role === 'host' && id) {
+        const u = new URL(location.href); u.searchParams.set('room', id); history.replaceState(null, '', u.toString());
+      }
+    }
+
+    // ======= PeerJS логика =======
+    function initAsHost() {
+      role = 'host'; meSymbol = 'X';
+      peer = new Peer(undefined, { debug: 1 });
+      peer.on('open', id => {
+        State.hostId = id; setRoomId(id); setStatus('Создана комната. Ждём подключение…'); updateUI();
+      });
+      peer.on('connection', c => {
+        if (conn) { c.close(); return; } // единственный соперник
+        conn = c; wireConnection();
+        State.started = true; updateUI();
+        // Отправим актуальное состояние
+        send({ type:'state', payload: snapshot() });
+      });
+      peer.on('error', err => setStatus('Ошибка Peer: ' + err));
+    }
+
+    function initAsGuest(hostId) {
+      role = 'guest'; meSymbol = 'O';
+      peer = new Peer(undefined, { debug: 1 });
+      peer.on('open', id => {
+        setRoomId(hostId);
+        conn = peer.connect(hostId, { reliable: true });
+        wireConnection();
+      });
+      peer.on('error', err => setStatus('Ошибка Peer: ' + err));
+    }
+
+    function wireConnection() {
+      conn.on('open', () => {
+        if (role === 'guest') setStatus('Подключено. Ждём состояние игры…');
+        else setStatus('Игрок подключился. Ваш ход: X.');
+      });
+      conn.on('data', msg => {
+        const { type, payload } = msg || {};
+        if (type === 'state') {
+          hydrate(payload);
+        } else if (type === 'move' && role === 'host') {
+          // Валидируем ход гостя только на стороне хоста
+          const { index, symbol } = payload;
+          if (applyMove(index, symbol)) {
+            updateUI();
+            send({ type:'state', payload: snapshot() });
+          }
+        } else if (type === 'reset') {
+          hydrate(payload);
+        }
+      });
+      conn.on('close', () => {
+        setStatus('Соединение закрыто. Ожидаем переподключение или обновите страницу.');
+        State.started = false; updateUI();
+      });
+    }
+
+    // ======= Кнопки =======
+    resetBtn.addEventListener('click', () => {
+      resetGame();
+    });
+
+    createBtn.addEventListener('click', () => {
+      // Пересоздать как хост
+      try { peer && peer.destroy(); } catch {}
+      initAsHost(); updateUI();
+    });
+
+    joinBtn.addEventListener('click', () => {
+      const id = joinInput.value.trim(); if (!id) return;
+      try { peer && peer.destroy(); } catch {}
+      initAsGuest(id); updateUI();
+    });
+
+    // ======= Старт =======
+    // Если есть ?room= — входим как гость; иначе создаём комнату
+    if (urlRoom) { initAsGuest(urlRoom); meSymbol = 'O'; }
+    else { initAsHost(); meSymbol = 'X'; }
+
+    // Начальный рендер
+    renderBoard(); updateUI();
+  </script>
+</body>
+</html>
